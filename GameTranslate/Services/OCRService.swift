@@ -8,7 +8,7 @@ struct OCRResult {
     let elapsedMs: Int
 }
 
-final class OCRService {
+final class OCRService: Sendable {
     func recognizeEnglishText(
         fromJPEGData data: Data,
         mode: OCRSpeedMode,

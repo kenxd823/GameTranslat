@@ -67,27 +67,10 @@ struct LiveControlView: View {
                         }
 
                         // Step 2: Start Screen Broadcast (ReplayKit)
-                        HStack(spacing: 12) {
-                            ZStack {
-                                Circle()
-                                    .fill(coordinator.isBroadcastActive ? Color.red : Color.green)
-                                    .frame(width: 48, height: 48)
-                                BroadcastPickerRepresentable()
-                                    .frame(width: 48, height: 48)
-                            }
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(coordinator.isBroadcastActive ? "กำลังจับภาพหน้าจอเกม (LIVE)" : "ขั้นที่ 2: กดปุ่มวงกลมเพื่อเริ่มแชร์จอ")
-                                    .font(.headline)
-                                Text("เลือก GameTranslate แล้วกด Start Broadcast จากนั้นสลับไปเข้าเกมได้เลย")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                        }
-                        .padding()
-                        .background(Color(.secondarySystemGroupedBackground))
-                        .cornerRadius(14)
+                        BroadcastActionButton(
+                            isBroadcastActive: coordinator.isBroadcastActive,
+                            preferredExtensionBundleID: AppConstants.broadcastExtensionBundleID
+                        )
                     }
 
                     // 3. Diagnostics & Quick Settings Bar
