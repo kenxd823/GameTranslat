@@ -1,0 +1,78 @@
+name: Build iOS IPA (Unsigned)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle ID หลักของแอป (ค่าเริ่มต้น com.gametranslate.app)"
+        required: false
+        default: "com.gametranslate.app"
+
+jobs:
+  build-ios:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen
+
+      - name: Generate Xcode project
+        run: |
+          xcodegen generate
+
+      - name: Build GameTranslate + BroadcastExtension (Unsigned)
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.gametranslate.app' }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project GameTranslate.xcodeproj \
+            -scheme GameTranslate \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            APP_BUNDLE_ID="$BUNDLE_ID" \
+            APP_GROUP_ID="group.$BUNDLE_ID" \
+            BROADCAST_BUNDLE_ID="$BUNDLE_ID.broadcast" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package Unsigned IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/GameTranslate.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: GameTranslate.app not found at $APP_PATH"
+            exit 1
+          fi
+          if [ ! -d "$APP_PATH/PlugIns/BroadcastExtension.appex" ]; then
+            echo "Error: BroadcastExtension.appex was not embedded inside PlugIns/"
+            ls -la "$APP_PATH"
+            exit 1
+          fi
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry GameTranslate-unsigned.ipa Payload
+          ls -lh GameTranslate-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameTranslate-unsigned-ipa
+          path: GameTranslate-unsigned.ipa
+          retention-days: 30

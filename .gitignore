@@ -1,0 +1,20 @@
+# Xcode & Swift
+.DS_Store
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+build/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.mobileprovision
+*.p12
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Local secrets / artifacts
+Payload/
+*.log
