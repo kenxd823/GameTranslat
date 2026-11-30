@@ -1,0 +1,59 @@
+workflows:
+  ios-unsigned-ipa:
+    name: GameTranslate iOS Unsigned IPA
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        APP_BUNDLE_ID: "com.gametranslate.app"
+    scripts:
+      - name: Install XcodeGen and generate Xcode project
+        script: |
+          set -eo pipefail
+          xcodebuild -version
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Build GameTranslate + BroadcastExtension (Unsigned)
+        script: |
+          set -eo pipefail
+          xcodebuild build \
+            -project GameTranslate.xcodeproj \
+            -scheme GameTranslate \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            APP_BUNDLE_ID="$APP_BUNDLE_ID" \
+            APP_GROUP_ID="group.$APP_BUNDLE_ID" \
+            BROADCAST_BUNDLE_ID="$APP_BUNDLE_ID.broadcast" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Package Unsigned IPA
+        script: |
+          set -eo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/GameTranslate.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Error: GameTranslate.app not found at $APP_PATH"
+            exit 1
+          fi
+          if [ ! -d "$APP_PATH/PlugIns/BroadcastExtension.appex" ]; then
+            echo "Error: BroadcastExtension.appex was not embedded inside GameTranslate.app/PlugIns!"
+            ls -la "$APP_PATH"
+            exit 1
+          fi
+
+          mkdir -p build/Payload build/ios/ipa
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -qry ios/ipa/GameTranslate-unsigned.ipa Payload
+          ls -lh ios/ipa/GameTranslate-unsigned.ipa
+
+    artifacts:
+      - build/ios/ipa/*.ipa
