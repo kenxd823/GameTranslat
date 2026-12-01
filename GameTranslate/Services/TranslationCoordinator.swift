@@ -18,6 +18,7 @@ final class TranslationCoordinator: ObservableObject {
         didSet {
             SettingsStore.shared.save(settings)
             pipManager.updateSettings(settings)
+            updateCachedSettingsJSON()
         }
     }
 
@@ -35,6 +36,9 @@ final class TranslationCoordinator: ObservableObject {
     private let ocrService = OCRService()
     private let translationService = TranslationService()
     private let darwinNotifier = DarwinNotifier()
+    private let localIPCServer = LocalIPCServer()
+    private let settingsJSONLock = NSLock()
+    private var cachedSettingsJSON: Data = Data("{}".utf8)
 
     private var activeTask: Task<Void, Never>?
     private var lastProcessedSequence: Int = -1
@@ -44,10 +48,30 @@ final class TranslationCoordinator: ObservableObject {
         AppConstants.sharedContainerURL != nil
     }
 
+    var isBroadcastExtensionEmbedded: Bool {
+        guard let plugInsURL = Bundle.main.builtInPlugInsURL,
+              let items = try? FileManager.default.contentsOfDirectory(
+                  at: plugInsURL,
+                  includingPropertiesForKeys: nil
+              ) else {
+            return false
+        }
+        return items.contains { $0.pathExtension == "appex" }
+    }
+
+    var ipcChannelStatusText: String {
+        if isAppGroupAvailable {
+            return "App Group"
+        }
+        return "Local IPC"
+    }
+
     init() {
         let loaded = SettingsStore.shared.load()
         self.settings = loaded
         self.pipManager.updateSettings(loaded)
+        self.updateCachedSettingsJSON()
+        self.setupLocalIPCServer()
         self.setupDarwinObservers()
         self.refreshBroadcastStatusFromDisk()
     }
@@ -55,6 +79,7 @@ final class TranslationCoordinator: ObservableObject {
     deinit {
         activeTask?.cancel()
         darwinNotifier.removeAllObservers()
+        localIPCServer.stop()
     }
 
     // MARK: - Public Controls
@@ -145,40 +170,84 @@ final class TranslationCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Local IPC Server Setup (Free Apple ID fallback)
+
+    private func updateCachedSettingsJSON() {
+        guard let encoded = try? JSONEncoder().encode(settings) else { return }
+        settingsJSONLock.lock()
+        cachedSettingsJSON = encoded
+        settingsJSONLock.unlock()
+    }
+
+    private func setupLocalIPCServer() {
+        localIPCServer.onSettingsRequest = { [weak self] in
+            guard let self = self else { return Data("{}".utf8) }
+            self.settingsJSONLock.lock()
+            let data = self.cachedSettingsJSON
+            self.settingsJSONLock.unlock()
+            return data
+        }
+
+        localIPCServer.onStatusChange = { [weak self] active in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if active {
+                    self.handleBroadcastStarted()
+                } else {
+                    self.handleBroadcastFinished()
+                }
+            }
+        }
+
+        localIPCServer.onFrameReceived = { [weak self] jpegData, seq, width, height in
+            Task { @MainActor in
+                self?.processIncomingJPEGData(jpegData, sequence: seq, width: width, height: height)
+            }
+        }
+
+        localIPCServer.start()
+    }
+
     // MARK: - Broadcast IPC Pipeline
 
     private func setupDarwinObservers() {
         darwinNotifier.observe(name: AppConstants.Notifications.broadcastStarted) { [weak self] in
             Task { @MainActor in
-                guard let self = self else { return }
-                self.isBroadcastActive = true
-                self.lastProcessedSequence = -1
-                self.lastTranslatedEnglishKey = ""
-                self.lastError = nil
-                self.pipManager.displaySubtitle(
-                    thai: "เชื่อมต่อหน้าจอเกมแล้ว • กำลังรอข้อความภาษาอังกฤษ...",
-                    badge: "LIVE • \(self.settings.provider.shortName)"
-                )
+                self?.handleBroadcastStarted()
             }
         }
 
         darwinNotifier.observe(name: AppConstants.Notifications.broadcastFinished) { [weak self] in
             Task { @MainActor in
-                guard let self = self else { return }
-                self.isBroadcastActive = false
-                self.activeTask?.cancel()
-                self.pipManager.displaySubtitle(
-                    thai: "หยุดการแชร์หน้าจอแล้ว",
-                    badge: "Broadcast หยุดทำงาน"
-                )
+                self?.handleBroadcastFinished()
             }
         }
 
         darwinNotifier.observe(name: AppConstants.Notifications.newFrameAvailable) { [weak self] in
             Task { @MainActor in
-                self?.handleIncomingBroadcastFrame()
+                self?.handleIncomingAppGroupFrame()
             }
         }
+    }
+
+    private func handleBroadcastStarted() {
+        isBroadcastActive = true
+        lastProcessedSequence = -1
+        lastTranslatedEnglishKey = ""
+        lastError = nil
+        pipManager.displaySubtitle(
+            thai: "เชื่อมต่อหน้าจอเกมแล้ว • กำลังรอข้อความภาษาอังกฤษ...",
+            badge: "LIVE • \(settings.provider.shortName)"
+        )
+    }
+
+    private func handleBroadcastFinished() {
+        isBroadcastActive = false
+        activeTask?.cancel()
+        pipManager.displaySubtitle(
+            thai: "หยุดการแชร์หน้าจอแล้ว",
+            badge: "Broadcast หยุดทำงาน"
+        )
     }
 
     private func refreshBroadcastStatusFromDisk() {
@@ -188,25 +257,28 @@ final class TranslationCoordinator: ObservableObject {
         }
     }
 
-    private func handleIncomingBroadcastFrame() {
+    private func handleIncomingAppGroupFrame() {
         guard let frameURL = AppConstants.latestFrameURL else { return }
         let meta = FrameEnvelope.read()
-
-        if let meta = meta {
-            if meta.sequence == lastProcessedSequence {
-                return
-            }
-            lastProcessedSequence = meta.sequence
-            isBroadcastActive = meta.broadcastActive
-            lastFrameSizeText = "\(meta.imageWidth)×\(meta.imageHeight)"
-        } else {
-            isBroadcastActive = true
-        }
+        let seq = meta?.sequence ?? (lastProcessedSequence + 1)
+        let width = meta?.imageWidth ?? 0
+        let height = meta?.imageHeight ?? 0
 
         guard let jpegData = try? Data(contentsOf: frameURL), !jpegData.isEmpty else {
             return
         }
+        processIncomingJPEGData(jpegData, sequence: seq, width: width, height: height)
+    }
 
+    private func processIncomingJPEGData(_ jpegData: Data, sequence: Int, width: Int, height: Int) {
+        if sequence > 0 && sequence == lastProcessedSequence {
+            return
+        }
+        lastProcessedSequence = sequence
+        isBroadcastActive = true
+        if width > 0 && height > 0 {
+            lastFrameSizeText = "\(width)×\(height)"
+        }
         framesReceivedCount += 1
 
         // Cancel stale in-flight translation so latest game dialogue always wins

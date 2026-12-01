@@ -10,8 +10,8 @@ import QuartzCore
 /// 1. Dropping audio buffers and throttling video frames to `scanIntervalSeconds`.
 /// 2. Performing a zero-allocation 16x16 luma diff before creating any CIImage.
 /// 3. Cropping to the configured ROI and downscaling to <= 960px before JPEG encoding.
-/// 4. Writing the small JPEG (~50-100 KB) to the shared App Group container and
-///    signaling the Main App (kept alive via PiP) to run accurate Vision OCR + translation.
+/// 4. Delivering the small JPEG (~50-100 KB) to the Main App via App Group (when available)
+///    or automatically falling back to Localhost HTTP (`127.0.0.1:49281`) for Free Apple IDs.
 final class SampleHandler: RPBroadcastSampleHandler {
     private let ciContext = CIContext(options: [
         .useSoftwareRenderer: false,
@@ -20,32 +20,46 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private let notifier = DarwinNotifier()
     private let stateLock = NSLock()
+    private let localIPCBaseURL = "http://127.0.0.1:49281"
+
+    private lazy var localSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 2.0
+        config.timeoutIntervalForResource = 3.0
+        config.waitsForConnectivity = false
+        config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 2
+        return URLSession(configuration: config)
+    }()
 
     private var settings = SettingsStore.shared.load()
     private var lastProcessedTime: CFTimeInterval = 0
     private var lastSentTime: CFTimeInterval = 0
+    private var lastSettingsPullTime: CFTimeInterval = 0
     private var lastLumaGrid: [UInt8] = []
     private var sequenceNumber: Int = 0
     private var forceNextFrame: Bool = true
+    private var isUploadingFrame: Bool = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         stateLock.lock()
         settings = SettingsStore.shared.load()
         lastProcessedTime = 0
         lastSentTime = 0
+        lastSettingsPullTime = 0
         lastLumaGrid = []
         sequenceNumber = 0
         forceNextFrame = true
+        isUploadingFrame = false
         stateLock.unlock()
 
         notifier.observe(name: AppConstants.Notifications.settingsUpdated) { [weak self] in
             guard let self = self else { return }
-            let reloaded = SettingsStore.shared.load()
-            self.stateLock.lock()
-            self.settings = reloaded
-            self.forceNextFrame = true
-            self.stateLock.unlock()
+            self.refreshSettingsFromAvailableSource()
         }
+
+        // Pull latest ROI/scan settings from Local IPC in case App Group is unavailable
+        pullSettingsFromLocalIPC()
 
         FrameEnvelope.write(FrameEnvelope(
             sequence: 0,
@@ -56,6 +70,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             broadcastActive: true
         ))
         DarwinNotifier.post(name: AppConstants.Notifications.broadcastStarted)
+        postStatusToLocalIPC(active: true)
     }
 
     override func broadcastPaused() {
@@ -82,6 +97,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             broadcastActive: false
         ))
         DarwinNotifier.post(name: AppConstants.Notifications.broadcastFinished)
+        postStatusToLocalIPC(active: false)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
@@ -99,7 +115,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
         lastProcessedTime = now
         let previousGrid = lastLumaGrid
         let previousSentTime = lastSentTime
+        let shouldPullSettings = (AppConstants.sharedContainerURL == nil) && ((now - lastSettingsPullTime) >= 5.0)
+        if shouldPullSettings {
+            lastSettingsPullTime = now
+        }
         stateLock.unlock()
+
+        if shouldPullSettings {
+            pullSettingsFromLocalIPC()
+        }
 
         autoreleasepool {
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
@@ -127,31 +151,115 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 return
             }
 
-            // 4. Write to shared App Group and notify Main App
-            guard let frameURL = AppConstants.latestFrameURL else { return }
-            do {
-                try jpegResult.data.write(to: frameURL, options: .atomic)
-                stateLock.lock()
-                sequenceNumber += 1
-                let seq = sequenceNumber
-                lastLumaGrid = currentGrid
-                lastSentTime = now
-                forceNextFrame = false
-                stateLock.unlock()
+            stateLock.lock()
+            sequenceNumber += 1
+            let seq = sequenceNumber
+            lastLumaGrid = currentGrid
+            lastSentTime = now
+            forceNextFrame = false
+            stateLock.unlock()
 
-                FrameEnvelope.write(FrameEnvelope(
+            // 4. Primary channel: App Group + Darwin Notification (when available)
+            var wroteToAppGroup = false
+            if let frameURL = AppConstants.latestFrameURL {
+                do {
+                    try jpegResult.data.write(to: frameURL, options: .atomic)
+                    FrameEnvelope.write(FrameEnvelope(
+                        sequence: seq,
+                        timestamp: Date().timeIntervalSince1970,
+                        imageWidth: jpegResult.width,
+                        imageHeight: jpegResult.height,
+                        orientationRaw: orientation.rawValue,
+                        broadcastActive: true
+                    ))
+                    DarwinNotifier.post(name: AppConstants.Notifications.newFrameAvailable)
+                    wroteToAppGroup = true
+                } catch {
+                    wroteToAppGroup = false
+                }
+            }
+
+            // 5. Fallback channel: Localhost HTTP IPC (works even on Free Apple IDs without App Groups!)
+            if !wroteToAppGroup {
+                postFrameToLocalIPC(
+                    jpegData: jpegResult.data,
                     sequence: seq,
-                    timestamp: Date().timeIntervalSince1970,
-                    imageWidth: jpegResult.width,
-                    imageHeight: jpegResult.height,
-                    orientationRaw: orientation.rawValue,
-                    broadcastActive: true
-                ))
-                DarwinNotifier.post(name: AppConstants.Notifications.newFrameAvailable)
-            } catch {
-                // Ignore transient write errors to keep broadcast alive.
+                    width: jpegResult.width,
+                    height: jpegResult.height
+                )
             }
         }
+    }
+
+    // MARK: - Local IPC (127.0.0.1:49281) Fallback
+
+    private func refreshSettingsFromAvailableSource() {
+        if AppConstants.sharedContainerURL != nil {
+            let reloaded = SettingsStore.shared.load()
+            stateLock.lock()
+            settings = reloaded
+            forceNextFrame = true
+            stateLock.unlock()
+        } else {
+            pullSettingsFromLocalIPC()
+        }
+    }
+
+    private func pullSettingsFromLocalIPC() {
+        guard let url = URL(string: "\(localIPCBaseURL)/settings") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        localSession.dataTask(with: request) { [weak self] data, _, _ in
+            guard let self = self,
+                  let data = data,
+                  let decoded = try? JSONDecoder().decode(TranslatorSettings.self, from: data) else {
+                return
+            }
+            self.stateLock.lock()
+            self.settings = decoded
+            self.forceNextFrame = true
+            self.stateLock.unlock()
+        }.resume()
+    }
+
+    private func postStatusToLocalIPC(active: Bool) {
+        guard let url = URL(string: "\(localIPCBaseURL)/status") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = Data((active ? "started" : "finished").utf8)
+        localSession.dataTask(with: request) { _, _, _ in }.resume()
+    }
+
+    private func postFrameToLocalIPC(jpegData: Data, sequence: Int, width: Int, height: Int) {
+        stateLock.lock()
+        if isUploadingFrame {
+            stateLock.unlock()
+            return
+        }
+        isUploadingFrame = true
+        stateLock.unlock()
+
+        guard let url = URL(string: "\(localIPCBaseURL)/frame") else {
+            stateLock.lock()
+            isUploadingFrame = false
+            stateLock.unlock()
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        request.setValue("\(sequence)", forHTTPHeaderField: "X-Seq")
+        request.setValue("\(width)", forHTTPHeaderField: "X-Width")
+        request.setValue("\(height)", forHTTPHeaderField: "X-Height")
+        request.httpBody = jpegData
+
+        localSession.dataTask(with: request) { [weak self] _, _, _ in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            self.isUploadingFrame = false
+            self.stateLock.unlock()
+        }.resume()
     }
 
     // MARK: - Orientation & Image Processing
@@ -178,7 +286,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
             image = image.oriented(orientation)
         }
 
-        // Normalize origin to (0, 0) after orientation transform
         let extent = image.extent
         guard extent.width > 16, extent.height > 16 else { return nil }
         if extent.origin.x != 0 || extent.origin.y != 0 {
@@ -189,7 +296,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let fullH = image.extent.height
         let clamped = roi.clamped
 
-        // Convert top-left normalized ROI to CoreImage bottom-left coordinates
         let cropX = floor(CGFloat(clamped.x) * fullW)
         let cropW = max(16, floor(CGFloat(clamped.width) * fullW))
         let cropH = max(16, floor(CGFloat(clamped.height) * fullH))
@@ -232,7 +338,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         let planeCount = CVPixelBufferGetPlaneCount(pixelBuffer)
         if planeCount > 0 {
-            // Bi-planar YCbCr (420v / 420f): Plane 0 is already 8-bit luma (Y)
             guard let baseAddress = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else {
                 return samples
             }
@@ -251,7 +356,6 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
             }
         } else {
-            // Interleaved 32BGRA fallback
             guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
                 return samples
             }

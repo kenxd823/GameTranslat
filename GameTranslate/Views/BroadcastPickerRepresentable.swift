@@ -2,89 +2,103 @@ import SwiftUI
 import UIKit
 import ReplayKit
 
-/// Wraps Apple's native RPSystemBroadcastPickerView and stretches its internal UIButton
-/// across the full bounds so tapping anywhere on the button reliably opens the ReplayKit sheet.
+/// Wraps Apple's native RPSystemBroadcastPickerView at full visibility so iOS 16-26
+/// always handles direct taps AND programmatic `.touchUpInside` triggers reliably.
 struct BroadcastPickerRepresentable: UIViewRepresentable {
-    let preferredExtensionBundleID: String
+    @Binding var trigger: Bool
+    var preferredExtensionBundleID: String?
 
-    func makeUIView(context: Context) -> FullAreaBroadcastPickerView {
-        let container = FullAreaBroadcastPickerView()
-        container.updatePreferredExtension(preferredExtensionBundleID)
-        return container
-    }
-
-    func updateUIView(_ uiView: FullAreaBroadcastPickerView, context: Context) {
-        uiView.updatePreferredExtension(preferredExtensionBundleID)
-    }
-}
-
-final class FullAreaBroadcastPickerView: UIView {
-    private let picker = RPSystemBroadcastPickerView(frame: .zero)
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
+    func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
+        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+        picker.preferredExtension = preferredExtensionBundleID
         picker.showsMicrophoneButton = false
-        addSubview(picker)
+        picker.backgroundColor = .clear
+        styleInternalButton(in: picker)
+        return picker
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {
+        uiView.preferredExtension = preferredExtensionBundleID
+        uiView.showsMicrophoneButton = false
+        styleInternalButton(in: uiView)
+
+        if trigger {
+            DispatchQueue.main.async {
+                triggerInternalButton(in: uiView)
+                trigger = false
+            }
+        }
     }
 
-    func updatePreferredExtension(_ bundleID: String) {
-        picker.preferredExtension = bundleID
-        picker.showsMicrophoneButton = false
-        setNeedsLayout()
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        picker.frame = bounds
-        for subview in picker.subviews {
-            subview.frame = picker.bounds
+    private func styleInternalButton(in view: UIView) {
+        for subview in view.subviews {
             if let button = subview as? UIButton {
-                button.contentHorizontalAlignment = .fill
-                button.contentVerticalAlignment = .fill
+                button.tintColor = .white
+                button.imageView?.tintColor = .white
+                button.setTitleColor(.white, for: .normal)
+            } else {
+                styleInternalButton(in: subview)
+            }
+        }
+    }
+
+    private func triggerInternalButton(in view: UIView) {
+        for subview in view.subviews {
+            if let button = subview as? UIButton {
+                button.sendActions(for: .touchUpInside)
+                return
+            } else {
+                triggerInternalButton(in: subview)
             }
         }
     }
 }
 
-/// Styled button card that embeds the native ReplayKit picker directly on top
-/// so tapping anywhere on the button reliably opens iOS's Screen Broadcast sheet.
+/// Reliable Broadcast button for iOS 16-26:
+/// - Shows the native ReplayKit icon on the left (directly tappable at opacity 1.0)
+/// - Tapping anywhere else on the card programmatically triggers the picker's internal UIButton
 struct BroadcastActionButton: View {
     let isBroadcastActive: Bool
-    let preferredExtensionBundleID: String
+    let preferredExtensionBundleID: String?
+
+    @State private var triggerPicker: Bool = false
 
     var body: some View {
-        ZStack {
-            HStack(spacing: 10) {
-                Image(systemName: isBroadcastActive ? "record.circle.fill" : "dot.radiowaves.left.and.right")
-                    .font(.headline)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isBroadcastActive ? "กำลังแชร์หน้าจอเกม (แตะเพื่อหยุด)" : "2. เริ่มแชร์หน้าจอเกม (Broadcast)")
-                        .font(.subheadline.weight(.semibold))
-                    Text("เลือก GameTranslate แล้วกด เริ่มถ่ายทอดสด")
-                        .font(.caption2)
-                        .opacity(0.88)
-                }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.bold))
-                    .opacity(0.8)
-            }
-            .foregroundColor(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .background(isBroadcastActive ? Color.red : Color.green)
-            .cornerRadius(14)
+        HStack(spacing: 12) {
+            // Visible, real native ReplayKit picker (direct tap always works on every iOS version)
+            BroadcastPickerRepresentable(
+                trigger: $triggerPicker,
+                preferredExtensionBundleID: preferredExtensionBundleID
+            )
+            .frame(width: 44, height: 44)
+            .background(Color.white.opacity(0.18))
+            .clipShape(Circle())
 
-            // Nearly transparent native ReplayKit picker covering the full button hit area
-            BroadcastPickerRepresentable(preferredExtensionBundleID: preferredExtensionBundleID)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .opacity(0.02)
+            // Tapping the rest of the card triggers the picker programmatically
+            Button {
+                triggerPicker = true
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(isBroadcastActive ? "กำลังแชร์หน้าจอเกม (แตะเพื่อหยุด)" : "ขั้นที่ 2: เริ่มแชร์หน้าจอเกม (Broadcast)")
+                            .font(.subheadline.weight(.semibold))
+                        Text("แตะที่ปุ่มนี้หรือไอคอนวงกลมด้านซ้าย แล้วกด เริ่มถ่ายทอดสด")
+                            .font(.caption2)
+                            .opacity(0.9)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .opacity(0.85)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .frame(height: 58)
+        .foregroundColor(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(isBroadcastActive ? Color.red : Color.green)
+        .cornerRadius(14)
     }
 }

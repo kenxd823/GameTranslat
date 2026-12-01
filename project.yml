@@ -53,6 +53,7 @@ targets:
       - sdk: ReplayKit.framework
       - sdk: Vision.framework
       - sdk: PhotosUI.framework
+      - sdk: Network.framework
 
   BroadcastExtension:
     type: app-extension

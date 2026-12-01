@@ -71,6 +71,19 @@ struct LiveControlView: View {
                             isBroadcastActive: coordinator.isBroadcastActive,
                             preferredExtensionBundleID: AppConstants.broadcastExtensionBundleID
                         )
+
+                        if !coordinator.isBroadcastExtensionEmbedded {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundColor(.orange)
+                                Text("ไม่พบ BroadcastExtension ในแพ็กเกจแอป (โปรแกรมลงแอปอาจตัด Extension ออก) — แนะนำติดตั้งด้วย AltStore/SideStore หรือตรวจ Advanced Options ใน Sideloadly")
+                                    .font(.caption)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.14))
+                            .cornerRadius(10)
+                        }
                     }
 
                     // 3. Diagnostics & Quick Settings Bar
@@ -89,9 +102,14 @@ struct LiveControlView: View {
 
                         HStack {
                             diagnosticPill(
-                                title: "App Group",
-                                value: coordinator.isAppGroupAvailable ? "พร้อม" : "ไม่พร้อม",
-                                ok: coordinator.isAppGroupAvailable
+                                title: "ช่องทางส่งภาพ",
+                                value: coordinator.ipcChannelStatusText,
+                                ok: true
+                            )
+                            diagnosticPill(
+                                title: "Extension",
+                                value: coordinator.isBroadcastExtensionEmbedded ? "พบ" : "ไม่พบ",
+                                ok: coordinator.isBroadcastExtensionEmbedded
                             )
                             diagnosticPill(
                                 title: "เฟรมที่รับ",
@@ -99,7 +117,7 @@ struct LiveControlView: View {
                                 ok: true
                             )
                             diagnosticPill(
-                                title: "ผู้ให้บริการ",
+                                title: "ตัวแปล",
                                 value: coordinator.settings.provider.shortName,
                                 ok: true
                             )
