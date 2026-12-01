@@ -54,6 +54,8 @@ targets:
       - sdk: Vision.framework
       - sdk: PhotosUI.framework
       - sdk: Network.framework
+      - sdk: AppIntents.framework
+      - sdk: UniformTypeIdentifiers.framework
 
   BroadcastExtension:
     type: app-extension

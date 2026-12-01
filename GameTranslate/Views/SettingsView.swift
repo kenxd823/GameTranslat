@@ -126,6 +126,12 @@ struct SettingsView: View {
 
                 // 4. PiP Overlay Style
                 Section {
+                    Picker("รูปแบบการแสดงผลใน PiP", selection: $coordinator.settings.pipDisplayMode) {
+                        ForEach(PiPDisplayMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
                     Picker("สัดส่วนหน้าต่าง PiP", selection: $coordinator.settings.pipAspect) {
                         ForEach(PiPAspectPreset.allCases) { preset in
                             Text(preset.displayName).tag(preset)

@@ -30,11 +30,14 @@ final class TranslationCoordinator: ObservableObject {
     @Published private(set) var framesReceivedCount: Int = 0
     @Published private(set) var lastFrameSizeText: String = "-"
     @Published private(set) var lastLatencyText: String = "-"
+    @Published private(set) var lastAnnotatedImage: UIImage?
+    private var lastFullScreenSession: FullScreenOverlaySession?
     @Published private(set) var history: [TranslationHistoryItem] = []
 
     let pipManager = PiPManager()
     private let ocrService = OCRService()
     private let translationService = TranslationService()
+    private let overlayRenderer = InPlaceOverlayRenderer()
     private let darwinNotifier = DarwinNotifier()
     private let localIPCServer = LocalIPCServer()
     private let settingsJSONLock = NSLock()
@@ -131,9 +134,10 @@ final class TranslationCoordinator: ObservableObject {
         }
     }
 
-    /// Manual image OCR + translation test (used by TestSandboxView with PhotosPicker).
+    /// Manual image OCR + full-screen in-place translation test (used by TestSandboxView with PhotosPicker).
     func translateSampleImage(_ image: UIImage) async {
-        guard let cgImage = image.cgImage else { return }
+        let upImage = image.normalizedUpImage()
+        guard let cgImage = upImage.cgImage else { return }
 
         isProcessingFrame = true
         lastError = nil
@@ -146,7 +150,7 @@ final class TranslationCoordinator: ObservableObject {
                 filterHUDNoise: settings.filterShortHUDNoise
             )
             let clean = TextSimilarity.normalize(ocr.text)
-            guard !clean.isEmpty else {
+            guard !ocr.blocks.isEmpty, !clean.isEmpty else {
                 lastError = "ไม่พบข้อความภาษาอังกฤษในภาพนี้"
                 pipManager.displaySubtitle(
                     thai: "ไม่พบข้อความภาษาอังกฤษในภาพที่เลือก",
@@ -156,17 +160,50 @@ final class TranslationCoordinator: ObservableObject {
                 return
             }
 
-            let output = try await translationService.translateEnglishToThai(
-                text: clean,
+            let batch = try await translationService.translateBlocks(
+                ocr.blocks,
                 settings: settings
             )
+
+            let annotated = overlayRenderer.renderAnnotatedImage(
+                baseImage: upImage,
+                blocks: batch.blocks,
+                maxLongestSide: 1440
+            )
+            lastAnnotatedImage = annotated
+
+            let combinedThai = batch.blocks.map(\.translatedThai).joined(separator: "\n")
+            let output = TranslationOutput(
+                translatedText: combinedThai,
+                fromCache: batch.allFromCache,
+                elapsedMs: batch.elapsedMs
+            )
+
             applyTranslationResult(
                 english: clean,
                 output: output,
-                ocrMs: ocr.elapsedMs
+                ocrMs: ocr.elapsedMs,
+                annotatedImage: annotated
             )
+
+            let session = FullScreenOverlaySession(
+                originalImage: upImage,
+                annotatedImage: annotated,
+                blocks: batch.blocks,
+                ocrMs: ocr.elapsedMs,
+                translateMs: batch.elapsedMs,
+                providerName: settings.provider.shortName
+            )
+            lastFullScreenSession = session
+            FullScreenTranslationStore.shared.present(session)
         } catch {
             handleError(error)
+        }
+    }
+
+    func reopenLastFullScreenTranslation() {
+        if let session = lastFullScreenSession {
+            FullScreenTranslationStore.shared.present(session)
         }
     }
 
@@ -307,18 +344,48 @@ final class TranslationCoordinator: ObservableObject {
                     return
                 }
 
-                let output = try await self.translationService.translateEnglishToThai(
-                    text: cleanEnglish,
-                    settings: currentSettings
-                )
-                if Task.isCancelled { return }
+                if currentSettings.pipDisplayMode == .fullScreenAnnotated,
+                   !ocr.blocks.isEmpty,
+                   let baseImage = UIImage(data: jpegData)?.normalizedUpImage() {
+                    let batch = try await self.translationService.translateBlocks(
+                        ocr.blocks,
+                        settings: currentSettings
+                    )
+                    if Task.isCancelled { return }
 
-                self.lastTranslatedEnglishKey = cleanEnglish
-                self.applyTranslationResult(
-                    english: cleanEnglish,
-                    output: output,
-                    ocrMs: ocr.elapsedMs
-                )
+                    let annotated = self.overlayRenderer.renderAnnotatedImage(
+                        baseImage: baseImage,
+                        blocks: batch.blocks,
+                        maxLongestSide: 1080
+                    )
+                    let combinedThai = batch.blocks.map(\.translatedThai).joined(separator: "\n")
+                    let output = TranslationOutput(
+                        translatedText: combinedThai,
+                        fromCache: batch.allFromCache,
+                        elapsedMs: batch.elapsedMs
+                    )
+                    self.lastTranslatedEnglishKey = cleanEnglish
+                    self.lastAnnotatedImage = annotated
+                    self.applyTranslationResult(
+                        english: cleanEnglish,
+                        output: output,
+                        ocrMs: ocr.elapsedMs,
+                        annotatedImage: annotated
+                    )
+                } else {
+                    let output = try await self.translationService.translateEnglishToThai(
+                        text: cleanEnglish,
+                        settings: currentSettings
+                    )
+                    if Task.isCancelled { return }
+
+                    self.lastTranslatedEnglishKey = cleanEnglish
+                    self.applyTranslationResult(
+                        english: cleanEnglish,
+                        output: output,
+                        ocrMs: ocr.elapsedMs
+                    )
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -332,7 +399,8 @@ final class TranslationCoordinator: ObservableObject {
     private func applyTranslationResult(
         english: String,
         output: TranslationOutput,
-        ocrMs: Int
+        ocrMs: Int,
+        annotatedImage: UIImage? = nil
     ) {
         lastEnglishText = english
         lastThaiText = output.translatedText
@@ -342,12 +410,16 @@ final class TranslationCoordinator: ObservableObject {
         lastLatencyText = "OCR \(ocrMs)ms • แปล \(output.elapsedMs)ms\(cacheTag)"
 
         let badge = "LIVE • \(settings.provider.shortName)\(cacheTag)"
-        pipManager.displaySubtitle(
-            thai: output.translatedText,
-            english: english,
-            badge: badge,
-            isError: false
-        )
+        if settings.pipDisplayMode == .fullScreenAnnotated, let annotated = annotatedImage {
+            pipManager.displayAnnotatedImage(annotated, badge: badge)
+        } else {
+            pipManager.displaySubtitle(
+                thai: output.translatedText,
+                english: english,
+                badge: badge,
+                isError: false
+            )
+        }
 
         let item = TranslationHistoryItem(
             timestamp: Date(),

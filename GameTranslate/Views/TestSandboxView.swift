@@ -104,7 +104,21 @@ struct TestSandboxView: View {
                             .cornerRadius(12)
                         }
 
-                        if let img = previewImage {
+                        if let annotated = coordinator.lastAnnotatedImage {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("ภาพที่แปลทับตำแหน่งเดิมแล้ว (แตะรูปเพื่อดูเต็มจอ/ซูม):")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.accentColor)
+                                Image(uiImage: annotated)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(maxHeight: 240)
+                                    .cornerRadius(10)
+                                    .onTapGesture {
+                                        coordinator.reopenLastFullScreenTranslation()
+                                    }
+                            }
+                        } else if let img = previewImage {
                             Image(uiImage: img)
                                 .resizable()
                                 .scaledToFit()

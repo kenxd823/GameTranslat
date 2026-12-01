@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var coordinator: TranslationCoordinator
+    @ObservedObject private var fullScreenStore = FullScreenTranslationStore.shared
 
     var body: some View {
         TabView {
@@ -27,6 +28,11 @@ struct ContentView: View {
                 .tabItem {
                     Label("วิธีใช้", systemImage: "book.pages")
                 }
+        }
+        .fullScreenCover(item: $fullScreenStore.activeSession) { session in
+            FullScreenOverlayView(session: session) {
+                fullScreenStore.dismiss()
+            }
         }
     }
 }

@@ -94,6 +94,27 @@ enum OCRSpeedMode: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum PiPDisplayMode: String, Codable, CaseIterable, Identifiable {
+    case subtitleCard = "subtitle_card"
+    case fullScreenAnnotated = "full_screen_annotated"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .subtitleCard: return "กล่องซับไตเติล (อ่านบทสนทนา/ข้อความยาว)"
+        case .fullScreenAnnotated: return "แปลทับตำแหน่งเดิมทั้งหน้าจอใน PiP"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .subtitleCard: return "ซับไตเติล"
+        case .fullScreenAnnotated: return "ทับภาพทั้งจอ"
+        }
+    }
+}
+
 enum PiPAspectPreset: String, Codable, CaseIterable, Identifiable {
     case wideBar = "wide_bar"
     case mediumCard = "medium_card"
@@ -147,6 +168,7 @@ struct TranslatorSettings: Codable, Equatable {
     var glossary: [GlossaryEntry] = []
 
     // PiP Appearance
+    var pipDisplayMode: PiPDisplayMode = .subtitleCard
     var pipAspect: PiPAspectPreset = .wideBar
     var pipFontSize: Double = 36.0
     var pipBackgroundOpacity: Double = 0.86

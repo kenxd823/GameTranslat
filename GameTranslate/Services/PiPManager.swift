@@ -79,11 +79,14 @@ final class PiPManager: NSObject, ObservableObject {
     }()
 
     private let renderer = PiPSubtitleRenderer()
+    private let overlayRenderer = InPlaceOverlayRenderer()
     private let silentKeepAlive = SilentAudioKeepAlive()
     private var pipController: AVPictureInPictureController?
     private var possibleObservation: NSKeyValueObservation?
+    private var lastAnnotatedImage: UIImage?
+    private var lastAnnotatedBadge: String?
     private var lastPayload = SubtitleRenderPayload(
-        thaiText: "พร้อมแปลภาษาเกม (EN → TH)\nกดเริ่ม Broadcast เพื่อเริ่มแปลแบบเรียลไทม์",
+        thaiText: "พร้อมแปลภาษาเกม (EN → TH)\nกดเริ่ม Broadcast หรือใช้ Back Tap แปลทั้งจอ",
         englishText: nil,
         statusBadge: "GameTranslate • พร้อมใช้งาน"
     )
@@ -107,12 +110,19 @@ final class PiPManager: NSObject, ObservableObject {
         badge: String? = nil,
         isError: Bool = false
     ) {
+        lastAnnotatedImage = nil
         lastPayload = SubtitleRenderPayload(
             thaiText: thai,
             englishText: english,
             statusBadge: badge,
             isError: isError
         )
+        renderCurrentPayload()
+    }
+
+    func displayAnnotatedImage(_ image: UIImage, badge: String? = nil) {
+        lastAnnotatedImage = image
+        lastAnnotatedBadge = badge
         renderCurrentPayload()
     }
 
@@ -200,10 +210,20 @@ final class PiPManager: NSObject, ObservableObject {
     }
 
     private func renderCurrentPayload() {
-        guard let sampleBuffer = renderer.renderSampleBuffer(
-            payload: lastPayload,
-            settings: currentSettings
-        ) else {
+        let sampleBuffer: CMSampleBuffer?
+        if currentSettings.pipDisplayMode == .fullScreenAnnotated,
+           let annotated = lastAnnotatedImage {
+            sampleBuffer = overlayRenderer.makePiPSampleBuffer(
+                from: annotated,
+                badge: lastAnnotatedBadge
+            )
+        } else {
+            sampleBuffer = renderer.renderSampleBuffer(
+                payload: lastPayload,
+                settings: currentSettings
+            )
+        }
+        guard let sampleBuffer = sampleBuffer else {
             return
         }
 

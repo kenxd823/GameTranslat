@@ -23,8 +23,10 @@ struct LiveControlView: View {
 
                         PiPHostView(displayLayer: pipManager.displayLayer)
                             .aspectRatio(
-                                coordinator.settings.pipAspect.pixelSize.width /
-                                coordinator.settings.pipAspect.pixelSize.height,
+                                coordinator.settings.pipDisplayMode == .fullScreenAnnotated
+                                    ? (16.0 / 9.0)
+                                    : (coordinator.settings.pipAspect.pixelSize.width /
+                                       coordinator.settings.pipAspect.pixelSize.height),
                                 contentMode: .fit
                             )
                             .frame(maxWidth: .infinity)
@@ -32,6 +34,28 @@ struct LiveControlView: View {
                                 RoundedRectangle(cornerRadius: 14)
                                     .stroke(Color.white.opacity(0.12), lineWidth: 1)
                             )
+
+                        Picker("รูปแบบใน PiP", selection: $coordinator.settings.pipDisplayMode) {
+                            ForEach(PiPDisplayMode.allCases) { mode in
+                                Text(mode.shortName).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        if coordinator.settings.pipDisplayMode == .fullScreenAnnotated &&
+                           coordinator.settings.roiPreset != .fullScreen {
+                            Button {
+                                coordinator.settings.roiPreset = .fullScreen
+                            } label: {
+                                Label("แตะเพื่อตั้งโซนเป็น \"ทั้งหน้าจอ\" (แนะนำสำหรับโหมดทับภาพ)", systemImage: "viewfinder")
+                                    .font(.caption.bold())
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 8)
+                                    .background(Color.accentColor.opacity(0.15))
+                                    .foregroundColor(.accentColor)
+                                    .cornerRadius(10)
+                            }
+                        }
                     }
                     .padding()
                     .background(Color(.secondarySystemGroupedBackground))
