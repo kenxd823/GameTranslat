@@ -1,6 +1,7 @@
 import Foundation
 import Vision
 import CoreGraphics
+import ImageIO
 
 /// A detected text block in top-left normalized coordinates (0.0 ... 1.0)
 /// ready for in-place overlay rendering over game screenshots or live frames.
@@ -34,9 +35,11 @@ final class OCRService: Sendable {
             DispatchQueue.global(qos: .userInitiated).async {
                 let start = Date()
                 do {
+                    let aspect = Self.imageAspectRatio(fromData: data)
                     let handler = VNImageRequestHandler(data: data, options: [:])
                     let result = try self.performOCR(
                         handler: handler,
+                        aspectRatio: aspect,
                         mode: mode,
                         filterHUDNoise: filterHUDNoise,
                         start: start
@@ -58,9 +61,11 @@ final class OCRService: Sendable {
             DispatchQueue.global(qos: .userInitiated).async {
                 let start = Date()
                 do {
+                    let aspect = CGFloat(max(1, cgImage.width)) / CGFloat(max(1, cgImage.height))
                     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
                     let result = try self.performOCR(
                         handler: handler,
+                        aspectRatio: aspect,
                         mode: mode,
                         filterHUDNoise: filterHUDNoise,
                         start: start
@@ -73,8 +78,24 @@ final class OCRService: Sendable {
         }
     }
 
+    private static func imageAspectRatio(fromData data: Data) -> CGFloat {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+              let h = props[kCGImagePropertyPixelHeight] as? CGFloat,
+              w > 0, h > 0 else {
+            return 16.0 / 9.0
+        }
+        if let orientation = props[kCGImagePropertyOrientation] as? UInt32,
+           orientation >= 5 && orientation <= 8 {
+            return h / w
+        }
+        return w / h
+    }
+
     private func performOCR(
         handler: VNImageRequestHandler,
+        aspectRatio: CGFloat,
         mode: OCRSpeedMode,
         filterHUDNoise: Bool,
         start: Date
@@ -90,6 +111,7 @@ final class OCRService: Sendable {
         let observations = request.results ?? []
         let blocks = assembleSpatialBlocks(
             observations: observations,
+            aspectRatio: max(0.25, aspectRatio),
             filterHUDNoise: filterHUDNoise
         )
         let joined = blocks.map(\.text).joined(separator: "\n")
@@ -103,12 +125,13 @@ final class OCRService: Sendable {
         )
     }
 
-    /// Converts Vision observations into clean top-left normalized text blocks.
-    /// Keeps separate buttons/labels distinct while merging vertically adjacent,
-    /// horizontally aligned lines (such as card effects & dialogue paragraphs)
-    /// into a single coherent block for natural Thai translation.
+    /// Converts Vision observations into clean top-left normalized text blocks using
+    /// true aspect-corrected pixel proportions.
+    /// Keeps separate buttons/hotbar slots/HUD labels distinct while merging genuinely
+    /// stacked multi-line sentences (such as tooltips, dialogue, and card effects).
     private func assembleSpatialBlocks(
         observations: [VNRecognizedTextObservation],
+        aspectRatio: CGFloat,
         filterHUDNoise: Bool
     ) -> [OCRTextBlock] {
         struct LineItem {
@@ -133,8 +156,8 @@ final class OCRService: Sendable {
             let topLeftRect = CGRect(
                 x: max(0, min(1, vb.origin.x)),
                 y: max(0, min(1, 1.0 - vb.origin.y - vb.height)),
-                width: max(0.01, min(1.0 - vb.origin.x, vb.width)),
-                height: max(0.01, min(1.0, vb.height))
+                width: max(0.008, min(1.0 - vb.origin.x, vb.width)),
+                height: max(0.008, min(1.0, vb.height))
             )
             rawLines.append(LineItem(text: clean, rect: topLeftRect, avgLineHeight: topLeftRect.height))
         }
@@ -143,22 +166,30 @@ final class OCRService: Sendable {
 
         // 2. Sort top-to-bottom, left-to-right
         rawLines.sort { lhs, rhs in
-            let rowTol = min(lhs.avgLineHeight, rhs.avgLineHeight) * 0.6
+            let rowTol = min(lhs.avgLineHeight, rhs.avgLineHeight) * 0.55
             if abs(lhs.rect.midY - rhs.rect.midY) <= rowTol {
                 return lhs.rect.minX < rhs.rect.minX
             }
             return lhs.rect.minY < rhs.rect.minY
         }
 
-        // 3. Merge adjacent segments on the exact same horizontal line if very close horizontally
+        // 3. Conservative aspect-corrected horizontal merge:
+        // Vision already groups words in the same label/sentence.
+        // Only merge two horizontal observations when they are practically touching
+        // (<= 0.45x font height apart in true pixels) with matching font size.
         var horizontalMerged: [LineItem] = []
         for item in rawLines {
             if let lastIdx = horizontalMerged.indices.last {
                 let prev = horizontalMerged[lastIdx]
-                let sameRow = abs(prev.rect.midY - item.rect.midY) <= max(prev.avgLineHeight, item.avgLineHeight) * 0.55
-                let horizontalGap = item.rect.minX - prev.rect.maxX
-                let maxInlineGap = max(prev.avgLineHeight, item.avgLineHeight) * 1.4
-                if sameRow && horizontalGap >= -0.02 && horizontalGap <= maxInlineGap {
+                let refH = max(prev.avgLineHeight, item.avgLineHeight)
+                let minH = max(0.001, min(prev.avgLineHeight, item.avgLineHeight))
+                let sizeRatio = refH / minH
+                let sameRow = abs(prev.rect.midY - item.rect.midY) <= refH * 0.45
+
+                // Convert normalized X gap into units of line height using image aspectRatio
+                let gapInHeightUnits = ((item.rect.minX - prev.rect.maxX) * aspectRatio) / refH
+
+                if sameRow && sizeRatio <= 1.35 && gapInHeightUnits >= -0.35 && gapInHeightUnits <= 0.45 {
                     horizontalMerged[lastIdx].text += " " + item.text
                     horizontalMerged[lastIdx].rect = prev.rect.union(item.rect)
                     horizontalMerged[lastIdx].avgLineHeight = (prev.avgLineHeight + item.avgLineHeight) / 2.0
@@ -168,7 +199,8 @@ final class OCRService: Sendable {
             horizontalMerged.append(item)
         }
 
-        // 4. Cluster vertically adjacent paragraph lines (like card effects or multi-line buttons)
+        // 4. Cluster genuinely stacked paragraph lines (tooltips, card effects, dialogue)
+        // without gluing separate vertical HUD items or leaderboard rows together.
         var blocks: [LineItem] = []
         for line in horizontalMerged {
             var mergedIntoIndex: Int?
@@ -176,25 +208,32 @@ final class OCRService: Sendable {
                 let existing = blocks[idx]
                 let verticalGap = line.rect.minY - existing.rect.maxY
                 let refH = max(existing.avgLineHeight, line.avgLineHeight)
+                let minH = max(0.001, min(existing.avgLineHeight, line.avgLineHeight))
 
-                // Must be directly below existing block within ~1.05x line height
-                guard verticalGap >= -refH * 0.35 && verticalGap <= refH * 1.05 else {
+                // Tight paragraph line spacing
+                guard verticalGap >= -refH * 0.25 && verticalGap <= refH * 0.72 else {
                     continue
                 }
 
-                // Similar font size (avoids merging giant title into tiny body text)
-                let sizeRatio = max(existing.avgLineHeight, line.avgLineHeight) / max(0.001, min(existing.avgLineHeight, line.avgLineHeight))
-                guard sizeRatio <= 1.75 else { continue }
+                // Require closely matching font size
+                let sizeRatio = refH / minH
+                guard sizeRatio <= 1.38 else { continue }
 
-                // Significant horizontal overlap OR left-edge alignment
+                // Check horizontal overlap and aspect-corrected left alignment
                 let overlapLeft = max(existing.rect.minX, line.rect.minX)
                 let overlapRight = min(existing.rect.maxX, line.rect.maxX)
                 let overlapW = max(0, overlapRight - overlapLeft)
                 let minW = max(0.001, min(existing.rect.width, line.rect.width))
                 let overlapRatio = overlapW / minW
-                let leftAligned = abs(existing.rect.minX - line.rect.minX) <= refH * 1.2
+                let leftDiffInHeightUnits = (abs(existing.rect.minX - line.rect.minX) * aspectRatio) / refH
 
-                if overlapRatio >= 0.45 || (overlapRatio >= 0.2 && leftAligned) {
+                // Avoid merging two separate short single-word HUD tags unless very tightly stacked
+                let bothShortSingleWord = !existing.text.contains(" ") && !line.text.contains(" ") && existing.text.count <= 10 && line.text.count <= 10
+                if bothShortSingleWord && verticalGap > refH * 0.35 {
+                    continue
+                }
+
+                if overlapRatio >= 0.50 || (overlapRatio >= 0.22 && leftDiffInHeightUnits <= 0.75) {
                     mergedIntoIndex = idx
                     break
                 }

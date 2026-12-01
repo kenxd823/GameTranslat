@@ -60,18 +60,18 @@ final class InPlaceOverlayRenderer: Sendable {
                     height: block.normalizedRect.height * canvasSize.height
                 )
 
-                // Expand slightly so original English text is cleanly masked
-                let padX = max(6, min(14, rawRect.height * 0.22))
-                let padY = max(4, min(10, rawRect.height * 0.16))
+                // Expand slightly so original English text is cleanly masked without bleeding into neighboring slots
+                let padX = max(3, min(9, rawRect.height * 0.16))
+                let padY = max(3, min(8, rawRect.height * 0.14))
                 var boxRect = rawRect.insetBy(dx: -padX, dy: -padY)
 
-                // Ensure minimum readable size for tiny UI labels
-                if boxRect.width < 56 {
-                    let delta = (56 - boxRect.width) / 2
+                // Ensure minimum readable size for tiny UI labels without colliding with adjacent hotbar items
+                if boxRect.width < 38 {
+                    let delta = (38 - boxRect.width) / 2
                     boxRect = boxRect.insetBy(dx: -delta, dy: 0)
                 }
-                if boxRect.height < 26 {
-                    let delta = (26 - boxRect.height) / 2
+                if boxRect.height < 22 {
+                    let delta = (22 - boxRect.height) / 2
                     boxRect = boxRect.insetBy(dx: 0, dy: -delta)
                 }
 
